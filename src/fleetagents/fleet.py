@@ -9,6 +9,8 @@ from typing import List
 from .domain import Intent, Point, Trip, TripState, Vehicle, VehicleState
 from .world import World
 
+RESERVE_SOC = 0.15
+
 
 @dataclass
 class Scenario:
@@ -79,9 +81,11 @@ def kpis(vehicles: List[Vehicle], stats: dict) -> dict:
     return {
         "trips": len(trips),
         "completed": len(done),
+        "stranded": sum(v.state is VehicleState.STRANDED for v in vehicles),
+        "below_reserve": sum(v.soc < RESERVE_SOC for v in vehicles),
         "on_time_pct": round(100.0 * len(on_time) / len(done), 1) if done else 0.0,
         "avg_minutes": round(sum(t.elapsed_minutes for t in done) / len(done), 1) if done else 0.0,
-        "avg_detour_min": (
+        "avg_charge_delay_min": (
             round(sum(t.detour_minutes for t in trips) / len(trips), 2) if trips else 0.0
         ),
         "avg_end_soc": round(sum(v.soc for v in vehicles) / len(vehicles), 3) if vehicles else 0.0,

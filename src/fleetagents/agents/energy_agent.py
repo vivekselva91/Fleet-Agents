@@ -16,6 +16,7 @@ class EnergyAgent(Agent):
     RESERVE_SOC = 0.15        # hard floor on arrival
     COMFORT_SOC = 0.25        # below this, start looking for a stop
     TARGET_SOC = 0.80
+    REACH_MARGIN_SOC = 0.03   # spare charge required on arrival at a charger
 
     def propose(self, vehicle: Vehicle, context: Dict[str, Any]) -> List[Proposal]:
         if vehicle.state.value == "charging" or vehicle.charger_id:
@@ -60,12 +61,20 @@ class EnergyAgent(Agent):
         arrival_soc: float = 0.0,
     ) -> List[Proposal]:
         found = self.call("find_chargers", point=here, limit=3)
-        if not found.ok or not found.data:
+        options = []
+        if found.ok:
+            weather = self.call("get_weather", point=here)
+            penalty = 0.25 * (weather.data["severity"] if weather.ok else 1.0)
+            options = [
+                c for c in found.data
+                if vehicle.energy_for(c["km"], penalty) + self.REACH_MARGIN_SOC <= vehicle.soc
+            ]
+        if not options:
             return [
                 Proposal(
                     self.name,
                     Action.HANDOFF,
-                    "No charger with a free stall in range; needs a human decision.",
+                    "No free charger within reach; needs a human decision.",
                     utility=10.0,
                     confidence=0.9,
                     hard_constraint=urgent,
@@ -74,7 +83,7 @@ class EnergyAgent(Agent):
             ]
 
         best = None
-        for c in found.data:
+        for c in options:
             loc: Point = c["location"]
             if dest is not None:
                 via = self.call(

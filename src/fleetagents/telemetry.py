@@ -23,6 +23,8 @@ class Trace:
             directory = os.path.dirname(self.path)
             if directory:
                 os.makedirs(directory, exist_ok=True)
+            # start empty: adding to an old run would make two traces impossible to compare
+            open(self.path, "w", encoding="utf-8").close()
 
     def event(self, kind: str, **fields: Any) -> Dict[str, Any]:
         rec = {"kind": kind, **fields}

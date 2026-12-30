@@ -1,5 +1,7 @@
 # Fleet Agents
 
+[![ci](https://github.com/vivekselva91/Fleet-Agents/actions/workflows/ci.yml/badge.svg)](https://github.com/vivekselva91/Fleet-Agents/actions/workflows/ci.yml)
+
 **Cloud-to-vehicle coordination for autonomous fleets.** A multi-agent engine that decides, every two minutes and for every vehicle, whether to reroute around traffic, divert to a charger, message the rider, or hand control to a remote operator and records why.
 
 Pure Python, no dependencies, deterministic and replayable. `python -m fleetagents.cli simulate` runs a full evening-peak scenario in under a second.
@@ -57,10 +59,11 @@ flowchart LR
 ```
 hard constraints first        energy below reserve, severe blockage → wins outright
 then highest utility × confidence
-ties and zero-utility         → no action, vehicle continues
+agent wanted to act, too unsure → a remote operator decides
+nothing useful to do            → no action, vehicle continues
 ```
 
-Guardrails run *before* arbitration and veto with a written reason: confidence below the floor, reroute limit reached, detour exceeding the rider's tolerance, or an action still inside its cooldown. Vetoes are recorded, not silently dropped a decision you can't audit is a decision you can't ship.
+Guardrails run *before* arbitration and veto with a written reason: confidence below the floor, reroute limit reached, a delay (detour plus charging time) beyond the rider's tolerance, a reroute while a charger stall is reserved, or an action still inside its cooldown. Vetoes are recorded, not silently dropped: a decision you can't audit is a decision you can't ship.
 
 ```mermaid
 sequenceDiagram
@@ -77,7 +80,7 @@ sequenceDiagram
     O->>I: observe(AV-04)
     I-->>O: detour budget 4.0 min (intent: fastest)
     O->>P: guardrails(proposals)
-    P-->>O: reroute vetoed — detour exceeds rider budget
+    P-->>O: both survive
     O->>O: hard constraint wins
     O-->>E: reserve_charger(CHG-DEPOT)
 ```
@@ -85,56 +88,73 @@ sequenceDiagram
 ## Quickstart
 
 ```bash
-git clone https://github.com/vivekselvakumar/fleet-agents.git
-cd fleet-agents
+git clone https://github.com/vivekselva91/Fleet-Agents.git
+cd Fleet-Agents
 PYTHONPATH=src python -m fleetagents.cli simulate --vehicles 10 --minutes 90 --explain
 ```
 
 No install, no dependencies, Python 3.9+. Or `pip install -e .` and use the `fleetagents` command.
 
 ```
-  [16:22] AV-04: charge_stop on the energy agent's call (utility 12.0, confidence 0.92).
-          Projected arrival 11% SoC. Stop at CHG-DEPOT (350 kW): +3.7 min detour, 9 min plugged in.
-  [16:28] AV-07: holding course. Policy vetoed reroute: confidence 0.38 below floor 0.45.
-  [16:34] AV-06: handoff on the assist agent's call (utility 8.0, confidence 0.88).
-          Remote operator review: crawling at 9 kph beside collision blocking two lanes.
+  [16:02] AV-07: charge_stop on the energy agent's call (utility 5.0, confidence 0.92).
+          Projected arrival 21% SoC. Stop at CHG-DOWNTOWN (250 kW): +1.6 min detour, 13 min plugged in.
+  [16:02] AV-09: holding course. Policy vetoed charge_stop: charge delay 26.4 min exceeds
+          rider budget 4.0 min.
+  [16:24] AV-07: reroute on the route agent's call (utility 2.3, confidence 0.68).
+          Detour saves 2.3 min around collision blocking two lanes.
 
 KPIs
   trips              10
   completed          10
-  on_time_pct        60.0
-  avg_detour_min     0.76
+  stranded           0
+  below_reserve      0
+  on_time_pct        80.0
   reroutes           1
-  charge_stops       3
+  charge_stops       1
   handoffs           1
-  policy_vetoes      21
 ```
 
-Useful flags: `--seed` for reproducibility, `--trace traces/run.jsonl` to write the audit log, `--min-confidence` to tighten or loosen the escalation threshold, `--json` for machine-readable KPIs.
+(Shortened: a few of the lines from the command above.)
 
-## Does the agent stack earn its keep?
+Useful flags: `--seed` for reproducibility, `--trace traces/run.jsonl` to write the audit log, `--min-confidence` to tighten or loosen the escalation threshold, `--json` to print KPIs as JSON and nothing else.
 
-`PYTHONPATH=src python examples/compare_policies.py` — same scenarios, three configurations, mean over six seeds:
+## Which agents earn their keep?
 
-| config | on-time % | avg trip | avg end SoC | **stranded** | reroutes | charge stops | handoffs |
-|---|---|---|---|---|---|---|---|
-| baseline (no agents) | 81.7 | 22.3 min | 0.462 | 1 | 0 | 0 | 0 |
-| route-only | 81.7 | 22.3 min | 0.462 | 1 | 0.2 | 0 | 0 |
-| full stack | 50.0 | 30.4 min | 0.692 | **0** | 0.5 | 3.7 | 3.7 |
+`PYTHONPATH=src python examples/compare_policies.py` runs 100 seeded scenarios of 10 vehicles with
+different agents switched on. Mean per run, with the 95% interval:
 
-The full stack is *slower*. That is the finding, not a bug: charge stops and operator handoffs cost about eight minutes a trip and thirty points of on-time performance, and they buy zero stranded vehicles and a fleet that ends the shift at 69% charge instead of 46%. A stranded robotaxi is a recovery truck, a refund and a news story; a late one is a late one. The tradeoff is explicit in `Policy`, so you can price it differently.
+| Agents | On-time % | Avg trip (min) | **Ended below reserve** | Charge stops | Handoffs |
+|---|---|---|---|---|---|
+| none | 88.0 ±2.2 | 22.5 | 0.64 ±0.16 | 0 | 0 |
+| route only | 88.5 ±2.0 | 22.5 | 0.64 ±0.16 | 0 | 0 |
+| energy only | 58.0 ±3.5 | 30.2 | **0** | 3.4 | 0 |
+| energy + intent | 80.9 ±2.9 | 24.3 | **0** | 0.8 | 0 |
+| all four | 81.2 ±2.8 | 24.9 | **0** | 0.8 | 0.95 |
+
+What this shows, in this simulation:
+
+- **Energy does its job.** No vehicle ends below the 15% reserve, against 0.64 per run without it.
+- **Intent makes that affordable.** Knowing what each rider will tolerate removes most optional
+  charge stops and wins back about 23 points of on-time performance.
+- **Route and assist show no measurable benefit here.** Reroutes are rare (0.13 per run), and a
+  simulated operator only adds waiting time. The simulation has no road closures that a vehicle
+  cannot drive through, so it cannot show what an operator is worth.
+
+No configuration ran a battery empty: "below reserve" is a broken safety margin, not a breakdown.
+Vehicles also finish with less charge when optional stops are skipped, which this comparison does
+not price.
 
 ## Design notes
 
 **Proposals, not mutations.** Agents return intent; only the orchestrator writes. The diff between what was proposed and what was applied is the audit trail.
 
-**Permissioned tools.** Each tool declares which agents may call it — the route agent physically cannot reserve a charger. Every call is logged with arguments and outcome. Swapping the simulated feeds for real APIs means rewriting `tools.py` and nothing else.
+**Permissioned tools.** Each tool declares which agents may call it — the route agent physically cannot reserve a charger. Every call is logged with arguments and outcome, including refused ones. Swapping the simulated feeds for real APIs means rewriting `tools.py` and nothing else.
 
-**Confidence as an escalation signal.** Agents lower their own confidence when the picture is messy — a severe incident compounded by a storm. Below the policy floor, the decision goes to a human instead of being taken badly. That is the whole remote-assistance trigger, in one number.
+**Confidence as an escalation signal.** Agents lower their own confidence when the picture is messy — a severe incident compounded by a storm. If the only useful action is below the policy floor, a remote operator decides. With the default floor of 0.45 the built-in route agent never gets that unsure, so this starts to matter when you raise `--min-confidence`. The assist agent escalates separately, for blocked, slow or very late vehicles.
 
 **Cooldowns.** Without them an agent re-decides the same condition every tick and the rider gets six identical texts. Each action carries a per-vehicle cooldown.
 
-**Determinism.** Same seed, same run, every time. Tests assert it. You can diff two traces and see exactly which decision diverged.
+**Determinism.** Same seed, same trace file, byte for byte. Tests assert it. You can diff two traces and see exactly which decision diverged.
 
 **LLM optional, never load-bearing.** `llm.py` will have a model write the operator-facing narrative if `FLEET_LLM=anthropic` and a key are set. Control flow never depends on it. The model explains; the policy decides.
 
@@ -150,14 +170,14 @@ src/fleetagents/
   telemetry.py     JSONL traces
   llm.py           optional narration
   cli.py           simulate
-tests/             15 tests, stdlib unittest, no deps
-examples/          policy comparison, storm scenario
+tests/             31 tests, stdlib unittest, no deps
+examples/          agent comparison, storm scenario
 docs/              architecture notes
 ```
 
 ## Extending it
 
-Adding an agent is one file: subclass `Agent`, declare a name, return proposals. Add the name to the `allowed_agents` list of any tool it needs.
+Adding an agent is one file: subclass `Agent`, declare a name, return proposals. Add the name to the `allowed_agents` list of any tool it needs, and pass the agent to `Orchestrator(agents=[...])`.
 
 ```python
 class CurbAgent(Agent):
@@ -181,7 +201,7 @@ Obvious next steps: real road graph instead of straight-line sampling, multi-veh
 PYTHONPATH=src python -m unittest discover -s tests -t .
 ```
 
-Covers determinism, tool permissions, the energy reserve floor, rider detour budgets, hard-constraint precedence, veto reasons, the handoff path, and two full-fleet runs asserting no vehicle ever strands at zero charge.
+Covers determinism, tool permissions, the energy reserve floor, rider detour budgets, hard-constraint precedence, veto reasons, the handoff path, and rules checked on every tick of 60 full-fleet runs: stalls held match stalls reserved, vehicles charge only at chargers, and none ends below reserve.
 
 ## License
 

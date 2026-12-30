@@ -100,7 +100,7 @@ class OrchestratorTests(unittest.TestCase):
     def test_reroute_limit_is_enforced(self):
         v = Vehicle(id="AV-8", position=Point(5, 5), soc=0.8, state=VehicleState.ENROUTE)
         v.trip = make_trip(v.position, Point(12, 12))
-        self.orch.reroute_counts[v.id] = self.orch.policy.max_reroutes_per_trip
+        self.orch.reroute_counts[v.trip.id] = self.orch.policy.max_reroutes_per_trip
         p = Proposal("route", Action.REROUTE, "again", utility=5.0, confidence=0.9,
                      payload={"waypoint": Point(6, 6), "gain_min": 5.0})
         kept, vetoed = self.orch._guardrails(v, [p])

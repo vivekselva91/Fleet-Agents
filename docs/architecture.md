@@ -22,7 +22,8 @@ orchestrator, decides and writes. That buys three things:
 1. drop proposals that fail a guardrail        (reason recorded)
 2. if any hard constraint survives             → highest utility × confidence among those
 3. otherwise, among actionable proposals       → highest utility × confidence
-4. nothing actionable                          → vehicle continues
+4. nothing survived, but an agent was too unsure → a remote operator decides
+5. otherwise                                   → vehicle continues
 ```
 
 `utility` is expected benefit in loosely comparable units — minutes saved for a
@@ -38,10 +39,9 @@ be outvoted by any utility score.
 
 Agents lower their own confidence when the inputs conflict — a severe incident
 plus heavy weather, for example. When the best available proposal sits below
-`Policy.min_confidence`, it is vetoed rather than executed, which leaves either
-a safer alternative or nothing. Combined with the assist agent's own escalation
-rules, that produces the handoff behaviour without a separate "am I confused?"
-subsystem.
+`Policy.min_confidence`, it is vetoed rather than executed. If a safer
+alternative survives, that runs; if nothing does, the vehicle goes to a remote
+operator. The assist agent escalates on its own rules as well.
 
 Tuning `min_confidence` moves the whole fleet along the autonomy/teleop tradeoff
 in one number. Raise it and more decisions reach a human.
@@ -93,5 +93,7 @@ proposals, subject to the same confidence floor.
   vehicles.
 - **Charger contention is first-come.** Stalls are reserved on request; there is
   no fleet-wide optimisation of who charges where.
-- **Operators always resolve in one tick.** Real teleop has a queue and a
-  handling time distribution.
+- **Operators take a fixed 2 or 5 minutes** and always hand control back. Real
+  teleop has a queue and a handling time distribution.
+- **Nothing is impassable.** Incidents slow vehicles down but never block them,
+  so the simulation understates the value of rerouting and of operators.
