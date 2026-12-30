@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import urllib.request
 from typing import Any, Dict, Optional
 
@@ -19,14 +20,17 @@ class Narrator:
 
     def __init__(self, backend: Optional[str] = None, model: str = "claude-sonnet-4-6") -> None:
         self.backend = backend or os.environ.get("FLEET_LLM", "template")
-        self.model = model
+        self.model = os.environ.get("FLEET_LLM_MODEL", model)
+        self._warned = False
 
     def narrate(self, decision: Dict[str, Any]) -> str:
         if self.backend == "anthropic" and os.environ.get("ANTHROPIC_API_KEY"):
             try:
                 return self._anthropic(decision)
             except Exception:
-                pass  # fall through to the deterministic path
+                if not self._warned:  # say so once, then use the deterministic path
+                    print("narration API failed; using templates instead", file=sys.stderr)
+                    self._warned = True
         return self._template(decision)
 
     # ------------------------------------------------------------------

@@ -72,7 +72,8 @@ class Orchestrator:
             IntentAgent(self.tools, world),
             AssistAgent(self.tools, world),
         ]
-        self.reroute_counts: Dict[str, int] = {}
+        self.reroute_counts: Dict[str, int] = {}  # by trip
+        self._calls_traced = len(self.tools.calls)
         self.last_action_at: Dict[str, float] = {}
         self.stats: Dict[str, int] = {
             "reroutes": 0,
@@ -94,7 +95,9 @@ class Orchestrator:
         return decisions
 
     def _decide_and_act(self, vehicle: Vehicle, minutes: float) -> Decision:
-        if vehicle.state in (VehicleState.CHARGING, VehicleState.AWAITING_OPERATOR):
+        if vehicle.state in (
+            VehicleState.CHARGING, VehicleState.AWAITING_OPERATOR, VehicleState.STRANDED
+        ):
             return Decision(vehicle.id, None, note=f"vehicle {vehicle.state.value}")
 
         context = vehicle_context(self.world, vehicle)
@@ -109,12 +112,20 @@ class Orchestrator:
 
         kept, vetoed = self._guardrails(vehicle, proposals)
         chosen = self._arbitrate(kept)
+        if chosen is None:
+            chosen = self._escalate_uncertainty(vehicle, vetoed)
         decision = Decision(vehicle.id, chosen, kept, vetoed)
 
         if chosen is not None:
-            self._execute(vehicle, chosen)
-            self.last_action_at[f"{vehicle.id}:{chosen.action.value}"] = self.world.minutes
+            # a failed action must stay available: no cooldown unless it really happened
+            if self._execute(vehicle, chosen):
+                self.last_action_at[f"{vehicle.id}:{chosen.action.value}"] = self.world.minutes
+            else:
+                decision.note = f"{chosen.action.value} failed"
 
+        for call in self.tools.calls[self._calls_traced:]:
+            self.trace.event("tool_call", vehicle=vehicle.id, **call)
+        self._calls_traced = len(self.tools.calls)
         self.trace.event(
             "decision",
             t=round(self.world.minutes, 1),
@@ -123,8 +134,26 @@ class Orchestrator:
             chosen=chosen.to_dict() if chosen else None,
             considered=[p.to_dict() for p in kept],
             vetoed=vetoed,
+            note=decision.note,
         )
         return decision
+
+    def _escalate_uncertainty(self, vehicle: Vehicle, vetoed) -> Optional[Proposal]:
+        """An agent wanted to act but was too unsure, and nothing else applies: ask a human."""
+        unsure = [v for v in vetoed if v.get("low_confidence")]
+        last = self.last_action_at.get(f"{vehicle.id}:handoff")
+        cooldown = self.policy.cooldown_minutes.get("handoff", 0.0)
+        if not unsure or (last is not None and self.world.minutes - last < cooldown):
+            return None
+        first = unsure[0]
+        return Proposal(
+            "policy",
+            Action.HANDOFF,
+            f"Operator to decide on {first['action']}: {first['reason']}.",
+            utility=1.0,
+            confidence=1.0,
+            payload={"reason": f"low confidence {first['action']}", "severity": "normal"},
+        )
 
     # ---------------------------------------------------------- guardrails
 
@@ -135,8 +164,13 @@ class Orchestrator:
 
         for p in proposals:
             reason = None
+            low_confidence = False
             cooldown = self.policy.cooldown_minutes.get(p.action.value)
             last = self.last_action_at.get(f"{vehicle.id}:{p.action.value}")
+
+            # a vehicle about to run below reserve does not wait for a charge-stop cooldown
+            if p.hard_constraint and p.action is Action.CHARGE_STOP:
+                cooldown = None
 
             if cooldown and last is not None and self.world.minutes - last < cooldown:
                 reason = (
@@ -144,14 +178,18 @@ class Orchestrator:
                     f"cooldown {cooldown:.0f} min"
                 )
 
+            elif p.action is Action.REROUTE and vehicle.charger_id:
+                reason = f"on the way to a reserved stall at {vehicle.charger_id}"
+
             elif p.confidence < self.policy.min_confidence and not p.hard_constraint:
+                low_confidence = p.action is not Action.CONTINUE and p.score() > 0
                 reason = (
                     f"confidence {p.confidence:.2f} below floor "
                     f"{self.policy.min_confidence:.2f}"
                 )
 
             elif p.action is Action.REROUTE:
-                used = self.reroute_counts.get(vehicle.id, 0)
+                used = self.reroute_counts.get(self._trip_key(vehicle), 0)
                 if used >= self.policy.max_reroutes_per_trip:
                     reason = f"reroute limit reached ({used})"
                 elif self.policy.respect_detour_budget and budget is not None:
@@ -161,16 +199,27 @@ class Orchestrator:
                         reason = f"detour {-cost:.1f} min exceeds rider budget {budget:.1f} min"
 
             elif p.action is Action.CHARGE_STOP and not p.hard_constraint:
-                detour = float(p.payload.get("detour_min", 0.0))
-                if budget is not None and detour > budget:
-                    reason = f"charge detour {detour:.1f} min exceeds rider budget {budget:.1f} min"
+                delay = self._charge_delay(p)  # the rider waits through both parts
+                if budget is not None and delay > budget:
+                    reason = f"charge delay {delay:.1f} min exceeds rider budget {budget:.1f} min"
 
             if reason:
                 self.stats["vetoes"] += 1
-                vetoed.append({"agent": p.agent, "action": p.action.value, "reason": reason})
+                veto = {"agent": p.agent, "action": p.action.value, "reason": reason}
+                if low_confidence:
+                    veto["low_confidence"] = True
+                vetoed.append(veto)
             else:
                 kept.append(p)
         return kept, vetoed
+
+    @staticmethod
+    def _trip_key(vehicle: Vehicle) -> str:
+        return vehicle.trip.id if vehicle.trip else vehicle.id
+
+    @staticmethod
+    def _charge_delay(p: Proposal) -> float:
+        return float(p.payload.get("detour_min", 0.0)) + float(p.payload.get("charge_min", 0.0))
 
     @staticmethod
     def _detour_budget(vehicle: Vehicle, proposals: List[Proposal]) -> Optional[float]:
@@ -194,22 +243,25 @@ class Orchestrator:
 
     # ----------------------------------------------------------- execution
 
-    def _execute(self, vehicle: Vehicle, p: Proposal) -> None:
+    def _execute(self, vehicle: Vehicle, p: Proposal) -> bool:
+        """Apply one action. Returns False if it could not be carried out."""
         if p.action is Action.REROUTE:
             wp: Point = p.payload["waypoint"]
             vehicle.waypoints = [wp]
-            self.reroute_counts[vehicle.id] = self.reroute_counts.get(vehicle.id, 0) + 1
+            key = self._trip_key(vehicle)
+            self.reroute_counts[key] = self.reroute_counts.get(key, 0) + 1
             self.stats["reroutes"] += 1
 
         elif p.action is Action.CHARGE_STOP:
             res = self.tools.call("energy", "reserve_charger",
                                   charger_id=p.payload["charger_id"], vehicle_id=vehicle.id)
-            if res.ok:
-                vehicle.waypoints = [p.payload["waypoint"]]
-                vehicle.charger_id = p.payload["charger_id"]
-                self.stats["charge_stops"] += 1
-                if vehicle.trip:
-                    vehicle.trip.detour_minutes += float(p.payload.get("detour_min", 0.0))
+            if not res.ok:
+                return False
+            vehicle.waypoints = [p.payload["waypoint"]]
+            vehicle.charger_id = p.payload["charger_id"]
+            self.stats["charge_stops"] += 1
+            if vehicle.trip:
+                vehicle.trip.detour_minutes += self._charge_delay(p)
 
         elif p.action is Action.NOTIFY:
             self.tools.call("intent", "notify_passenger",
@@ -217,24 +269,48 @@ class Orchestrator:
             self.stats["notifications"] += 1
 
         elif p.action is Action.HANDOFF:
-            res = self.tools.call("assist", "page_remote_operator", vehicle_id=vehicle.id,
+            caller = "policy" if p.agent == "policy" else "assist"
+            res = self.tools.call(caller, "page_remote_operator", vehicle_id=vehicle.id,
                                   reason=p.payload.get("reason", p.rationale),
                                   severity=p.payload.get("severity", "normal"))
-            if res.ok:
-                vehicle.state = VehicleState.AWAITING_OPERATOR
-                vehicle.operator_ticket = res.data["ticket"]
+            if not res.ok:
+                return False
+            vehicle.state = VehicleState.AWAITING_OPERATOR
+            vehicle.operator_ticket = res.data["ticket"]
+            vehicle.operator_until = self.world.minutes + float(res.data["queue_minutes"])
+            if not vehicle.charger_id:  # a reserved charge stop outlives the handoff
                 vehicle.waypoints = []
-                self.stats["handoffs"] += 1
-                if vehicle.trip:
-                    vehicle.trip.state = TripState.ESCALATED
+            self.stats["handoffs"] += 1
+            if vehicle.trip:
+                vehicle.trip.state = TripState.ESCALATED
+
+        elif p.action is Action.HOLD:
+            vehicle.holding = True
+
+        return True
+
+    def _release_stall(self, vehicle: Vehicle) -> None:
+        if vehicle.charger_id:
+            self.tools.call("energy", "release_charger", charger_id=vehicle.charger_id)
+            vehicle.charger_id = None
 
     # ------------------------------------------------------------ movement
 
     def _advance(self, vehicle: Vehicle, minutes: float) -> None:
-        if vehicle.trip and vehicle.trip.state is TripState.ENROUTE:
+        # the rider also waits while an operator has the vehicle
+        if vehicle.trip and vehicle.trip.state in (TripState.ENROUTE, TripState.ESCALATED):
             vehicle.trip.elapsed_minutes += minutes
 
+        if vehicle.state is VehicleState.STRANDED:
+            return
+
+        if vehicle.holding:
+            vehicle.holding = False
+            return
+
         if vehicle.state is VehicleState.AWAITING_OPERATOR:
+            if self.world.minutes < vehicle.operator_until:
+                return
             # the operator resolves and hands control back
             vehicle.state = VehicleState.ENROUTE
             vehicle.operator_ticket = None
@@ -247,9 +323,7 @@ class Orchestrator:
             kw = charger.kw * 0.8 if charger else 100.0
             vehicle.soc = min(1.0, vehicle.soc + (kw * (minutes / 60.0)) / vehicle.battery_kwh)
             if vehicle.soc >= EnergyAgent.TARGET_SOC:
-                if vehicle.charger_id:
-                    self.tools.call("energy", "release_charger", charger_id=vehicle.charger_id)
-                vehicle.charger_id = None
+                self._release_stall(vehicle)
                 vehicle.state = VehicleState.ENROUTE if vehicle.trip else VehicleState.IDLE
             return
 
@@ -261,7 +335,15 @@ class Orchestrator:
         km = speed * (minutes / 60.0)
         weather_penalty = 0.25 * self.world.weather_at(vehicle.position)
         step_km = min(km, vehicle.position.distance_to(target))
-        vehicle.soc = max(0.0, vehicle.soc - vehicle.energy_for(step_km, weather_penalty))
+        needed = vehicle.energy_for(step_km, weather_penalty)
+        if needed > vehicle.soc:
+            vehicle.position = vehicle.position.toward(target, step_km * vehicle.soc / needed)
+            vehicle.soc = 0.0
+            vehicle.state = VehicleState.STRANDED
+            self._release_stall(vehicle)
+            self.trace.event("stranded", t=round(self.world.minutes, 1), vehicle=vehicle.id)
+            return
+        vehicle.soc -= needed
         vehicle.position = vehicle.position.toward(target, km)
 
         if vehicle.position.distance_to(target) < 0.2:
@@ -272,6 +354,7 @@ class Orchestrator:
                     return
             if vehicle.trip and vehicle.position.distance_to(vehicle.trip.destination) < 0.4:
                 vehicle.trip.state = TripState.COMPLETED
+                self._release_stall(vehicle)
                 vehicle.state = VehicleState.IDLE
                 self.trace.event(
                     "trip_completed",

@@ -8,7 +8,6 @@ teleoperations desk; swapping the implementation should not change the agents.
 
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
@@ -40,6 +39,7 @@ class ToolRegistry:
         self.world = world
         self._tools: Dict[str, ToolSpec] = {}
         self.calls: List[Dict[str, Any]] = []
+        self._tickets = 0
         self._register_defaults()
 
     # ------------------------------------------------------------ plumbing
@@ -53,14 +53,14 @@ class ToolRegistry:
     def call(self, agent: str, name: str, **kwargs: Any) -> ToolResult:
         spec = self._tools.get(name)
         if spec is None:
-            return ToolResult(name, False, None, f"unknown tool: {name}")
-        if agent not in spec.allowed_agents:
-            return ToolResult(name, False, None, f"{agent} is not permitted to call {name}")
-        try:
-            data = spec.fn(**kwargs)
-            result = ToolResult(name, True, data)
-        except Exception as exc:  # defensive: a bad tool must not kill the run
-            result = ToolResult(name, False, None, f"{type(exc).__name__}: {exc}")
+            result = ToolResult(name, False, None, f"unknown tool: {name}")
+        elif agent not in spec.allowed_agents:
+            result = ToolResult(name, False, None, f"{agent} is not permitted to call {name}")
+        else:
+            try:
+                result = ToolResult(name, True, spec.fn(**kwargs))
+            except Exception as exc:  # defensive: a bad tool must not kill the run
+                result = ToolResult(name, False, None, f"{type(exc).__name__}: {exc}")
         self.calls.append(
             {
                 "t": round(self.world.minutes, 1),
@@ -146,8 +146,9 @@ class ToolRegistry:
             return {"vehicle_id": vehicle_id, "delivered": True, "message": message}
 
         def page_remote_operator(vehicle_id: str, reason: str, severity: str) -> Dict[str, Any]:
+            self._tickets += 1  # a counter, not a random id: runs must be repeatable
             return {
-                "ticket": f"RA-{uuid.uuid4().hex[:6].upper()}",
+                "ticket": f"RA-{self._tickets:04d}",
                 "vehicle_id": vehicle_id,
                 "reason": reason,
                 "severity": severity,
@@ -172,7 +173,7 @@ class ToolRegistry:
             ToolSpec("notify_passenger", "Send a message to the rider in a vehicle.",
                      notify_passenger, ["intent", "dispatch"], mutating=True),
             ToolSpec("page_remote_operator", "Open a remote assistance ticket.",
-                     page_remote_operator, ["assist"], mutating=True),
+                     page_remote_operator, ["assist", "policy"], mutating=True),
         ]
         for s in specs:
             self.register(s)

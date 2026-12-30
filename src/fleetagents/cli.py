@@ -35,6 +35,7 @@ def _fleet_table(vehicles: List[Vehicle]) -> str:
 
 
 def simulate(args: argparse.Namespace) -> int:
+    say = (lambda *_: None) if args.json else print  # --json prints JSON and nothing else
     trace = Trace(path=args.trace)
     scenario = build_scenario(
         n_vehicles=args.vehicles,
@@ -46,9 +47,9 @@ def simulate(args: argparse.Namespace) -> int:
     orch = Orchestrator(scenario.world, policy=policy, trace=trace)
     narrator = Narrator()
 
-    print(f"scenario : {scenario.name}")
-    print(f"           {scenario.description}")
-    print(
+    say(f"scenario : {scenario.name}")
+    say(f"           {scenario.description}")
+    say(
         f"policy   : confidence floor {policy.min_confidence}, "
         f"reserve SoC {policy.reserve_soc:.0%}, "
         f"max {policy.max_reroutes_per_trip} reroutes/trip\n"
@@ -72,16 +73,16 @@ def simulate(args: argparse.Namespace) -> int:
                 }
                 clock = scenario.world.minutes % 1440
                 stamp = f"{int(clock // 60):02d}:{int(clock % 60):02d}"
-                print(f"  [{stamp}] {narrator.narrate(rec)}")
+                say(f"  [{stamp}] {narrator.narrate(rec)}")
 
-    print("\n" + _fleet_table(scenario.vehicles))
+    say("\n" + _fleet_table(scenario.vehicles))
     results = kpis(scenario.vehicles, orch.stats)
-    print("\nKPIs")
+    say("\nKPIs")
     for k, v in results.items():
-        print(f"  {k:<18} {v}")
+        say(f"  {k:<18} {v}")
 
     if args.trace:
-        print(f"\ntrace written to {args.trace} ({len(trace.events)} events, "
+        say(f"\ntrace written to {args.trace} ({len(trace.events)} events, "
               f"{len(orch.tools.calls)} tool calls)")
     if args.json:
         print(json.dumps(results, indent=2))
@@ -107,6 +108,10 @@ def main(argv: List[str] | None = None) -> int:
     sim.set_defaults(func=simulate)
 
     args = parser.parse_args(argv)
+    if args.vehicles < 1 or args.minutes <= 0 or args.tick <= 0:
+        parser.error("--vehicles must be at least 1; --minutes and --tick must be above 0")
+    if not (0 <= args.low_battery <= 1 and 0 <= args.min_confidence <= 1):
+        parser.error("--low-battery and --min-confidence must be between 0 and 1")
     return args.func(args)
 
 

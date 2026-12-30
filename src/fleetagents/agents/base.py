@@ -34,7 +34,7 @@ class Proposal:
     action: Action
     rationale: str
     utility: float = 0.0            # expected benefit, arbitrary but comparable units
-    confidence: float = 0.8         # 0..1, below policy floor forces human review
+    confidence: float = 0.8         # 0..1, below policy floor goes to a human operator
     hard_constraint: bool = False   # safety / energy floor: cannot be outvoted
     payload: Dict[str, Any] = field(default_factory=dict)
 

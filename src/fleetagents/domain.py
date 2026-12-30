@@ -115,6 +115,7 @@ class VehicleState(str, Enum):
     ENROUTE = "enroute"
     CHARGING = "charging"
     AWAITING_OPERATOR = "awaiting_operator"
+    STRANDED = "stranded"  # empty battery: needs a recovery truck
 
 
 @dataclass
@@ -129,6 +130,8 @@ class Vehicle:
     waypoints: List[Point] = field(default_factory=list)
     charger_id: Optional[str] = None
     operator_ticket: Optional[str] = None
+    operator_until: float = 0.0     # clock time when the operator hands control back
+    holding: bool = False           # stay put for this tick
 
     @property
     def range_km(self) -> float:
